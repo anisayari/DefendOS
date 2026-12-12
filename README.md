@@ -122,6 +122,11 @@ cp defendos.env.example defendos.env
 chmod 600 defendos.env
 ```
 
+The setup wizard writes the settings file atomically with owner-only permissions
+(`0600`). Keep each value on a single line. Inside double quotes, escape
+a literal quote as `\"` and a backslash as `\\`. Single-quoted values are literal.
+Run `python3 -m unittest test_setup` to check parsing and permissions offline.
+
 ## 🚀 Quick start
 
 ### 1. Launch the guided setup

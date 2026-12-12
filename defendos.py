@@ -16,6 +16,7 @@ import smtplib
 import ssl
 import subprocess
 import sys
+import tempfile
 import textwrap
 import time
 from dataclasses import dataclass
@@ -26,7 +27,6 @@ from email.parser import BytesParser
 from email.policy import default
 from email.utils import getaddresses, parseaddr
 from getpass import getpass
-from http import HTTPStatus
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from typing import Any
@@ -818,16 +818,7 @@ class InboundMessage:
 
 
 def load_env_file(path: Path, *, override: bool = False) -> None:
-    if not path.exists():
-        return
-
-    for raw_line in path.read_text(encoding="utf-8").splitlines():
-        line = raw_line.strip()
-        if not line or line.startswith("#") or "=" not in line:
-            continue
-        key, value = line.split("=", 1)
-        key = key.strip()
-        value = value.strip().strip('"').strip("'")
+    for key, value in read_env_settings(path).items():
         if override or key not in os.environ or os.environ.get(key, "") == "":
             os.environ[key] = value
 
@@ -842,11 +833,23 @@ def read_env_settings(path: Path) -> dict[str, str]:
         if not line or line.startswith("#") or "=" not in line:
             continue
         key, value = line.split("=", 1)
-        values[key.strip()] = value.strip().strip('"').strip("'")
+        key = key.strip()
+        if not key:
+            continue
+        value = value.strip()
+        if len(value) >= 2 and value[0] == value[-1] and value[0] in ('"', "'"):
+            quote = value[0]
+            value = value[1:-1]
+            if quote == '"':
+                # Only reverse escapes emitted by quote_env_value. Leave e.g. \n literal.
+                value = re.sub(r'\\(["\\])', r'\1', value)
+        values[key] = value
     return values
 
 
 def quote_env_value(value: str) -> str:
+    if re.search(r"[\x00\n\r\v\f\x1c-\x1e\x85\u2028\u2029]", value):
+        raise ValueError("Each setup value must fit on one line and contain no NUL bytes.")
     if value == "":
         return ""
     if re.fullmatch(r"[A-Za-z0-9_./:@,+<>\-]+", value):
@@ -856,6 +859,8 @@ def quote_env_value(value: str) -> str:
 
 
 def normalize_setup_value(key: str, value: Any) -> str:
+    if key in SETUP_SECRET_FIELDS:
+        return str(value or "")
     text = str(value or "").strip()
     if key in SETUP_BOOLEAN_FIELDS:
         return "true" if parse_bool(text, False) else "false"
@@ -1066,7 +1071,7 @@ def prompt_wizard_field(field: dict[str, Any], current_value: str, *, secret_pre
         return None
     if raw.strip() == "-":
         return "__CLEAR__"
-    return raw.strip()
+    return raw if field["key"] in SETUP_SECRET_FIELDS else raw.strip()
 
 
 def setup_command(config: Config, args: argparse.Namespace) -> int:
@@ -1145,7 +1150,10 @@ def setup_command(config: Config, args: argparse.Namespace) -> int:
         print("No change written.")
         return 0
 
-    refreshed_config = save_setup_values(config, updates)
+    try:
+        refreshed_config = save_setup_values(config, updates)
+    except ValueError as error:
+        raise RuntimeError("Invalid setup value. Check that each field fits on one line.") from error
     append_event(
         refreshed_config,
         "setup_saved",
@@ -1213,9 +1221,21 @@ def path_or_default(raw_value: str | None, default_path: Path) -> Path:
 
 def write_text(path: Path, content: str) -> None:
     path.parent.mkdir(parents=True, exist_ok=True)
-    temp_path = path.with_suffix(path.suffix + ".tmp")
-    temp_path.write_text(content, encoding="utf-8")
-    temp_path.replace(path)
+    # Write privately from the very first byte, even under a permissive umask.
+    # A unique name also keeps concurrent dashboard saves from sharing a file.
+    temp_path = None
+    try:
+        with tempfile.NamedTemporaryFile(
+            mode="w", encoding="utf-8", dir=path.parent, prefix=f".{path.name}.", delete=False
+        ) as handle:
+            temp_path = Path(handle.name)
+            handle.write(content)
+            handle.flush()
+            os.fsync(handle.fileno())
+        temp_path.replace(path)
+    finally:
+        if temp_path is not None:
+            temp_path.unlink(missing_ok=True)
 
 
 def write_json(path: Path, payload: Any) -> None:
