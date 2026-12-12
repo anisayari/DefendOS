@@ -18,6 +18,7 @@ import subprocess
 import sys
 import tempfile
 import textwrap
+import threading
 import time
 from dataclasses import dataclass
 from datetime import datetime, timezone
@@ -272,6 +273,13 @@ SETUP_SECRET_FIELDS = {
     "DEFENDOS_IMAP_PASSWORD",
 }
 
+SETUP_SAVE_LOCK = threading.RLock()
+SETUP_PORT_FIELDS = {"DEFENDOS_DASHBOARD_PORT", "DEFENDOS_SMTP_PORT", "DEFENDOS_IMAP_PORT"}
+SETUP_DURATION_FIELDS = {
+    "DEFENDOS_ALERT_SUPPRESS_MINUTES",
+    "DEFENDOS_CODEX_TIMEOUT_SECONDS",
+    "DEFENDOS_CODEX_SCHEDULED_TIMEOUT_SECONDS",
+}
 SETUP_BOOLEAN_FIELDS = {"DEFENDOS_CODEX_ENABLED"}
 
 SETUP_ORDER = [field["key"] for section in SETUP_SECTIONS for field in section["fields"]]
@@ -798,6 +806,7 @@ class Config:
     max_inbox_messages: int
     dashboard_host: str
     dashboard_port: int
+    inherited_setup_keys: frozenset[str] = frozenset()
 
 
 @dataclass
@@ -869,9 +878,21 @@ def normalize_setup_value(key: str, value: Any) -> str:
     return text
 
 
-def reset_reloadable_env() -> None:
-    for key in RELOADABLE_ENV_KEYS:
-        os.environ.pop(key, None)
+def validate_setup_number(key: str, value: str) -> None:
+    if not value or key not in SETUP_PORT_FIELDS | SETUP_DURATION_FIELDS:
+        return
+    try:
+        number = int(value)
+    except ValueError:
+        raise ValueError(f"{key} must be an integer.") from None
+    if key in SETUP_PORT_FIELDS and not 1 <= number <= 65535:
+        raise ValueError(f"{key} must be between 1 and 65535.")
+    if key in SETUP_DURATION_FIELDS and number < 0:
+        raise ValueError(f"{key} cannot be negative.")
+
+
+def dashboard_bind_changed(previous: Config, updated: Config) -> bool:
+    return (previous.dashboard_host, previous.dashboard_port) != (updated.dashboard_host, updated.dashboard_port)
 
 
 def render_env_file(values: dict[str, str]) -> str:
@@ -949,7 +970,7 @@ def build_setup_payload(config: Config) -> dict[str, Any]:
     secret_flags: dict[str, bool] = {}
 
     for key in SETUP_ORDER:
-        current_value = file_values.get(key)
+        current_value = os.environ.get(key) if key in config.inherited_setup_keys else file_values.get(key)
         if current_value in {None, ""}:
             current_value = os.environ.get(key)
         if current_value in {None, ""}:
@@ -991,7 +1012,10 @@ def build_setup_payload(config: Config) -> dict[str, Any]:
                     "required": bool(field.get("required")),
                     "input": field.get("input", "text"),
                     "choices": field.get("choices", []),
-                    "helper": field.get("helper", ""),
+                    "helper": (
+                        "The process environment overrides this local setting."
+                        if key in config.inherited_setup_keys else field.get("helper", "")
+                    ),
                     "placeholder": field.get("placeholder", ""),
                     "secret": key in SETUP_SECRET_FIELDS,
                     "present": secret_flags.get(key, False),
@@ -1019,8 +1043,13 @@ def build_setup_payload(config: Config) -> dict[str, Any]:
 
 
 def save_setup_values(config: Config, updates: dict[str, Any]) -> Config:
-    current_values = read_env_settings(config.env_path)
-    merged = dict(current_values)
+    # The dashboard can accept simultaneous edits from several tabs.
+    with SETUP_SAVE_LOCK:
+        return _save_setup_values(config, updates)
+
+
+def _save_setup_values(config: Config, updates: dict[str, Any]) -> Config:
+    merged = read_env_settings(config.env_path)
 
     for key in SETUP_ORDER:
         if key not in updates:
@@ -1028,6 +1057,8 @@ def save_setup_values(config: Config, updates: dict[str, Any]) -> Config:
         raw_value = updates.get(key)
         if raw_value is None:
             continue
+        if not isinstance(raw_value, (str, int, bool)):
+            raise ValueError(f"{key} must be a text field.")
         text = str(raw_value)
         if key in SETUP_SECRET_FIELDS and text == "":
             continue
@@ -1035,10 +1066,19 @@ def save_setup_values(config: Config, updates: dict[str, Any]) -> Config:
             merged[key] = ""
             continue
         merged[key] = normalize_setup_value(key, text)
+        validate_setup_number(key, merged[key])
 
-    write_text(config.env_path, render_env_file(merged))
-    reset_reloadable_env()
-    return build_config()
+    # Resolve external files and parse every setting before touching either
+    # the working file or the live process. A failed save must be retryable.
+    content = render_env_file(merged)
+    try:
+        candidate, loaded = prepare_config(config.base_dir, merged, config.inherited_setup_keys, validate=True)
+    except (RuntimeError, ValueError):
+        # A parser error can quote a private value from an external file.
+        raise ValueError("Check values in the local and external setup files.") from None
+    write_text(config.env_path, content)
+    apply_setup_environment(candidate, loaded)
+    return candidate
 
 
 def print_setup_status(payload: dict[str, Any]) -> None:
@@ -1153,21 +1193,23 @@ def setup_command(config: Config, args: argparse.Namespace) -> int:
     try:
         refreshed_config = save_setup_values(config, updates)
     except ValueError as error:
-        raise RuntimeError("Invalid setup value. Check that each field fits on one line.") from error
+        raise RuntimeError(f"Invalid setup value. {error}") from error
+    except OSError as error:
+        raise RuntimeError("Cannot read or write the local setup files.") from error
     append_event(
         refreshed_config,
         "setup_saved",
         {
             "source": "cli",
             "updated_keys": sorted(updates.keys()),
-            "restart_required": any(key in updates for key in {"DEFENDOS_DASHBOARD_HOST", "DEFENDOS_DASHBOARD_PORT"}),
+            "restart_required": dashboard_bind_changed(config, refreshed_config),
         },
     )
     refreshed_payload = build_setup_payload(refreshed_config)
     print()
     print("Setup saved.")
     print_setup_status(refreshed_payload)
-    if any(key in updates for key in {"DEFENDOS_DASHBOARD_HOST", "DEFENDOS_DASHBOARD_PORT"}):
+    if dashboard_bind_changed(config, refreshed_config):
         print("Dashboard bind changed. Restart the dashboard service to apply the new host or port.")
     return 0 if refreshed_payload.get("configured") else 2
 
@@ -1349,21 +1391,45 @@ def header_lookup(headers: dict[str, Any] | None, name: str) -> str | None:
     return None
 
 
-def load_external_env_files(base_dir: Path, env_path: Path) -> list[Path]:
-    load_env_file(env_path)
-    candidates = parse_csv(os.environ.get("DEFENDOS_EXTERNAL_ENV_FILES"))
-    if not candidates:
-        candidates = DEFAULT_EXTERNAL_ENV_FILES
-    paths = [Path(item).expanduser() for item in candidates]
-    for path in paths:
-        load_env_file(path)
-    return paths
-
-
 def build_config() -> Config:
     base_dir = Path(__file__).resolve().parent
+    inherited = frozenset(key for key in RELOADABLE_ENV_KEYS if os.environ.get(key))
+    config, loaded = prepare_config(base_dir, read_env_settings(base_dir / "defendos.env"), inherited)
+    apply_setup_environment(config, loaded)
+    return config
+
+
+def apply_setup_environment(config: Config, loaded: dict[str, str]) -> None:
+    for key in RELOADABLE_ENV_KEYS - config.inherited_setup_keys - loaded.keys():
+        os.environ.pop(key, None)
+    os.environ.update(loaded)
+
+
+def prepare_config(
+    base_dir: Path, settings: dict[str, str], inherited: frozenset[str], *, validate: bool = False,
+) -> tuple[Config, dict[str, str]]:
     env_path = base_dir / "defendos.env"
-    external_env_files = load_external_env_files(base_dir, env_path)
+    env = os.environ.copy()
+    # Discard settings from the previous files, never the caller's environment.
+    for key in RELOADABLE_ENV_KEYS - inherited:
+        env.pop(key, None)
+    loaded: dict[str, str] = {}
+
+    def add_missing(values: dict[str, str]) -> None:
+        for key, value in values.items():
+            if not env.get(key):
+                if "\x00" in key or "\x00" in value:
+                    raise ValueError("An environment setting contains an invalid NUL byte.")
+                env[key] = loaded[key] = value
+
+    add_missing(settings)
+    candidates = parse_csv(env.get("DEFENDOS_EXTERNAL_ENV_FILES")) or DEFAULT_EXTERNAL_ENV_FILES
+    external_env_files = [Path(item).expanduser() for item in candidates]
+    for path in external_env_files:
+        add_missing(read_env_settings(path))
+    if validate:
+        for key in SETUP_PORT_FIELDS | SETUP_DURATION_FIELDS:
+            validate_setup_number(key, env.get(key, ""))
 
     state_dir = base_dir / "state"
     runs_dir = state_dir / "runs"
@@ -1371,15 +1437,15 @@ def build_config() -> Config:
     jobs_dir = state_dir / "jobs"
 
     resend_from_email = (
-        os.environ.get("DEFENDOS_RESEND_FROM_EMAIL")
-        or (f"DefendOS <{os.environ.get('DEFENDOS_INBOX_ADDRESS')}>" if os.environ.get("DEFENDOS_INBOX_ADDRESS") else None)
-        or os.environ.get("RESEND_FROM_EMAIL")
+        env.get("DEFENDOS_RESEND_FROM_EMAIL")
+        or (f"DefendOS <{env.get('DEFENDOS_INBOX_ADDRESS')}>" if env.get("DEFENDOS_INBOX_ADDRESS") else None)
+        or env.get("RESEND_FROM_EMAIL")
         or "DefendOS <defendos@example.com>"
     )
 
-    admin_allowed_email = os.environ.get("ADMIN_ALLOWED_EMAIL") or None
-    discovered_from_address = os.environ.get("RESEND_FROM_EMAIL") or resend_from_email
-    allowed_senders = parse_csv(os.environ.get("DEFENDOS_ALLOWED_SENDERS"))
+    admin_allowed_email = env.get("ADMIN_ALLOWED_EMAIL") or None
+    discovered_from_address = env.get("RESEND_FROM_EMAIL") or resend_from_email
+    allowed_senders = parse_csv(env.get("DEFENDOS_ALLOWED_SENDERS"))
     if not allowed_senders:
         if admin_allowed_email:
             allowed_senders.append(admin_allowed_email)
@@ -1387,15 +1453,16 @@ def build_config() -> Config:
         if discovered_sender:
             allowed_senders.append(discovered_sender)
 
-    expected_public_ports = parse_csv(os.environ.get("DEFENDOS_EXPECTED_PUBLIC_PORTS")) or ["22", "80", "443"]
-    codex_timeout_seconds = parse_timeout_seconds(os.environ.get("DEFENDOS_CODEX_TIMEOUT_SECONDS"), 900)
+    expected_public_ports = parse_csv(env.get("DEFENDOS_EXPECTED_PUBLIC_PORTS")) or ["22", "80", "443"]
+    codex_timeout_seconds = parse_timeout_seconds(env.get("DEFENDOS_CODEX_TIMEOUT_SECONDS"), 900)
     scheduled_timeout_default = 0 if codex_timeout_seconds == 0 else min(codex_timeout_seconds, 180)
     codex_scheduled_timeout_seconds = parse_timeout_seconds(
-        os.environ.get("DEFENDOS_CODEX_SCHEDULED_TIMEOUT_SECONDS"),
+        env.get("DEFENDOS_CODEX_SCHEDULED_TIMEOUT_SECONDS"),
         scheduled_timeout_default,
     )
 
-    return Config(
+    candidate = Config(
+        inherited_setup_keys=inherited,
         base_dir=base_dir,
         env_path=env_path,
         external_env_files=external_env_files,
@@ -1408,53 +1475,54 @@ def build_config() -> Config:
         last_alert_path=state_dir / "last_alert.json",
         inbox_state_path=state_dir / "inbox_state.json",
         healthcheck_script=path_or_default(
-            os.environ.get("DEFENDOS_HEALTHCHECK_SCRIPT"),
+            env.get("DEFENDOS_HEALTHCHECK_SCRIPT"),
             base_dir / "healthcheck.sh",
         ),
         schema_path=base_dir / "codex_output.schema.json",
         dashboard_html_path=base_dir / "dashboard.html",
         expected_public_ports=expected_public_ports,
-        trusted_login_ips=parse_csv(os.environ.get("DEFENDOS_TRUSTED_LOGIN_IPS")),
-        alert_email_to=(os.environ.get("DEFENDOS_ALERT_EMAIL_TO") or admin_allowed_email or "").strip() or None,
-        inbox_address=(os.environ.get("DEFENDOS_INBOX_ADDRESS") or "defendos@example.com").strip().lower() or None,
+        trusted_login_ips=parse_csv(env.get("DEFENDOS_TRUSTED_LOGIN_IPS")),
+        alert_email_to=(env.get("DEFENDOS_ALERT_EMAIL_TO") or admin_allowed_email or "").strip() or None,
+        inbox_address=(env.get("DEFENDOS_INBOX_ADDRESS") or "defendos@example.com").strip().lower() or None,
         allowed_senders=sorted(set(item.strip().lower() for item in allowed_senders if item.strip())),
-        email_trigger_prefix=(os.environ.get("DEFENDOS_EMAIL_TRIGGER_PREFIX") or "defendos:").strip().lower(),
-        alert_min_severity=(os.environ.get("DEFENDOS_ALERT_MIN_SEVERITY") or "high").strip().lower(),
-        alert_suppress_minutes=int(os.environ.get("DEFENDOS_ALERT_SUPPRESS_MINUTES") or "120"),
-        codex_bin=os.environ.get("CODEX_BIN") or os.environ.get("DEFENDOS_CODEX_BIN") or "codex",
+        email_trigger_prefix=(env.get("DEFENDOS_EMAIL_TRIGGER_PREFIX") or "defendos:").strip().lower(),
+        alert_min_severity=(env.get("DEFENDOS_ALERT_MIN_SEVERITY") or "high").strip().lower(),
+        alert_suppress_minutes=int(env.get("DEFENDOS_ALERT_SUPPRESS_MINUTES") or "120"),
+        codex_bin=env.get("CODEX_BIN") or env.get("DEFENDOS_CODEX_BIN") or "codex",
         codex_model=(
-            (os.environ.get("DEFENDOS_CODEX_MODEL") or "").strip()
-            or (os.environ.get("OPENAI_EDITOR_CODEX_MODEL") or "").strip()
+            (env.get("DEFENDOS_CODEX_MODEL") or "").strip()
+            or (env.get("OPENAI_EDITOR_CODEX_MODEL") or "").strip()
             or None
         ),
         codex_timeout_seconds=codex_timeout_seconds,
         codex_scheduled_timeout_seconds=codex_scheduled_timeout_seconds,
-        codex_sandbox=(os.environ.get("DEFENDOS_CODEX_SANDBOX") or "read-only").strip(),
-        codex_enabled=parse_bool(os.environ.get("DEFENDOS_CODEX_ENABLED"), True),
-        openai_api_key=(os.environ.get("OPENAI_API_KEY") or "").strip() or None,
-        email_provider=(os.environ.get("DEFENDOS_EMAIL_PROVIDER") or ("resend" if os.environ.get("RESEND_API_KEY") else "smtp")).strip().lower(),
-        inbox_provider=(os.environ.get("DEFENDOS_INBOX_PROVIDER") or ("resend" if os.environ.get("RESEND_API_KEY") else "imap")).strip().lower(),
-        resend_api_key=(os.environ.get("RESEND_API_KEY") or "").strip() or None,
-        resend_api_base=(os.environ.get("DEFENDOS_RESEND_API_BASE") or "https://api.resend.com").rstrip("/"),
+        codex_sandbox=(env.get("DEFENDOS_CODEX_SANDBOX") or "read-only").strip(),
+        codex_enabled=parse_bool(env.get("DEFENDOS_CODEX_ENABLED"), True),
+        openai_api_key=env.get("OPENAI_API_KEY") or None,
+        email_provider=(env.get("DEFENDOS_EMAIL_PROVIDER") or ("resend" if env.get("RESEND_API_KEY") else "smtp")).strip().lower(),
+        inbox_provider=(env.get("DEFENDOS_INBOX_PROVIDER") or ("resend" if env.get("RESEND_API_KEY") else "imap")).strip().lower(),
+        resend_api_key=env.get("RESEND_API_KEY") or None,
+        resend_api_base=(env.get("DEFENDOS_RESEND_API_BASE") or "https://api.resend.com").rstrip("/"),
         resend_from_email=resend_from_email,
-        resend_reply_to_email=(os.environ.get("DEFENDOS_RESEND_REPLY_TO_EMAIL") or os.environ.get("RESEND_REPLY_TO_EMAIL") or "").strip() or None,
-        resend_test_from_email=(os.environ.get("DEFENDOS_RESEND_TEST_FROM_EMAIL") or discovered_from_address or "").strip() or None,
-        smtp_host=(os.environ.get("DEFENDOS_SMTP_HOST") or "").strip() or None,
-        smtp_port=int(os.environ.get("DEFENDOS_SMTP_PORT") or "465"),
-        smtp_username=(os.environ.get("DEFENDOS_SMTP_USERNAME") or "").strip() or None,
-        smtp_password=(os.environ.get("DEFENDOS_SMTP_PASSWORD") or "").strip() or None,
-        smtp_from=(os.environ.get("DEFENDOS_SMTP_FROM") or "").strip() or None,
-        smtp_use_ssl=parse_bool(os.environ.get("DEFENDOS_SMTP_USE_SSL"), True),
-        smtp_use_starttls=parse_bool(os.environ.get("DEFENDOS_SMTP_USE_STARTTLS"), False),
-        imap_host=(os.environ.get("DEFENDOS_IMAP_HOST") or "").strip() or None,
-        imap_port=int(os.environ.get("DEFENDOS_IMAP_PORT") or "993"),
-        imap_username=(os.environ.get("DEFENDOS_IMAP_USERNAME") or "").strip() or None,
-        imap_password=(os.environ.get("DEFENDOS_IMAP_PASSWORD") or "").strip() or None,
-        imap_folder=os.environ.get("DEFENDOS_IMAP_FOLDER") or "INBOX",
-        max_inbox_messages=int(os.environ.get("DEFENDOS_MAX_INBOX_MESSAGES") or "10"),
-        dashboard_host=os.environ.get("DEFENDOS_DASHBOARD_HOST") or "127.0.0.1",
-        dashboard_port=int(os.environ.get("DEFENDOS_DASHBOARD_PORT") or "8787"),
+        resend_reply_to_email=(env.get("DEFENDOS_RESEND_REPLY_TO_EMAIL") or env.get("RESEND_REPLY_TO_EMAIL") or "").strip() or None,
+        resend_test_from_email=(env.get("DEFENDOS_RESEND_TEST_FROM_EMAIL") or discovered_from_address or "").strip() or None,
+        smtp_host=(env.get("DEFENDOS_SMTP_HOST") or "").strip() or None,
+        smtp_port=int(env.get("DEFENDOS_SMTP_PORT") or "465"),
+        smtp_username=(env.get("DEFENDOS_SMTP_USERNAME") or "").strip() or None,
+        smtp_password=env.get("DEFENDOS_SMTP_PASSWORD") or None,
+        smtp_from=(env.get("DEFENDOS_SMTP_FROM") or "").strip() or None,
+        smtp_use_ssl=parse_bool(env.get("DEFENDOS_SMTP_USE_SSL"), True),
+        smtp_use_starttls=parse_bool(env.get("DEFENDOS_SMTP_USE_STARTTLS"), False),
+        imap_host=(env.get("DEFENDOS_IMAP_HOST") or "").strip() or None,
+        imap_port=int(env.get("DEFENDOS_IMAP_PORT") or "993"),
+        imap_username=(env.get("DEFENDOS_IMAP_USERNAME") or "").strip() or None,
+        imap_password=env.get("DEFENDOS_IMAP_PASSWORD") or None,
+        imap_folder=env.get("DEFENDOS_IMAP_FOLDER") or "INBOX",
+        max_inbox_messages=int(env.get("DEFENDOS_MAX_INBOX_MESSAGES") or "10"),
+        dashboard_host=env.get("DEFENDOS_DASHBOARD_HOST") or "127.0.0.1",
+        dashboard_port=int(env.get("DEFENDOS_DASHBOARD_PORT") or "8787"),
     )
+    return candidate, loaded
 
 
 class FileLock:
@@ -2882,13 +2950,21 @@ class DefendOSHandler(BaseHTTPRequestHandler):
 
         if parsed.path == "/api/setup":
             updates = {key: body.get(key) for key in SETUP_ORDER if key in body}
+            if not updates:
+                self.send_json({"error": "No setup fields to save."}, status=400)
+                return
             try:
-                refreshed_config = save_setup_values(self.defend_config, updates)
+                with SETUP_SAVE_LOCK:
+                    previous = self.defend_config
+                    refreshed_config = save_setup_values(previous, updates)
+                    self.server.defend_config = refreshed_config  # type: ignore[attr-defined]
+                    restart_required = dashboard_bind_changed(previous, refreshed_config)
             except (RuntimeError, ValueError) as error:
                 self.send_json({"error": str(error)}, status=400)
                 return
-            self.server.defend_config = refreshed_config  # type: ignore[attr-defined]
-            restart_required = any(key in updates for key in {"DEFENDOS_DASHBOARD_HOST", "DEFENDOS_DASHBOARD_PORT"})
+            except OSError:
+                self.send_json({"error": "Cannot read or write the local setup files."}, status=500)
+                return
             append_event(
                 refreshed_config,
                 "setup_saved",

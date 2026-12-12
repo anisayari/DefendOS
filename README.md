@@ -125,7 +125,20 @@ chmod 600 defendos.env
 The setup wizard writes the settings file atomically with owner-only permissions
 (`0600`). Keep each value on a single line. Inside double quotes, escape
 a literal quote as `\"` and a backslash as `\\`. Single-quoted values are literal.
-Run `python3 -m unittest test_setup` to check parsing and permissions offline.
+
+The wizard validates the proposed configuration before updating the file or
+the running process. Ports must be between 1 and 65535. Keep timeout and
+suppression values nonnegative. Variables inherited from the process take
+precedence over local files, including after a dashboard save. Change these
+variables in the service environment if you need to replace them.
+
+The dashboard saves edited fields only. Edits made while a save is running
+stay in the form for the next save. Two tabs may edit different fields in
+the same dashboard process. If both edit the same field, the last save wins.
+Coordinate writes from other processes, such as a separate CLI wizard.
+
+Run `python3 -m unittest test_setup test_setup_runtime` to check parsing,
+permissions, concurrent saves and recovery from failed writes offline.
 
 ## 🚀 Quick start
 

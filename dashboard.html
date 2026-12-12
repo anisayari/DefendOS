@@ -1303,7 +1303,7 @@
               <form id="setupForm" class="setup-form" onsubmit="saveSetup(event)">
                 <div class="empty">Chargement du setup wizard...</div>
               </form>
-              <pre id="setupResult" class="console">Aucune modification de setup en attente.</pre>
+              <pre id="setupResult" class="console" role="status">Aucune modification de setup en attente.</pre>
             </article>
           </section>
         </div>
@@ -1316,7 +1316,9 @@
         runtime: null,
         serviceScope: "user",
         selectedRunId: null,
-        setupDirty: false,
+        setupChanges: new Set(),
+        setupSaving: false,
+        refreshVersion: 0,
       };
 
       function escapeHtml(value) {
@@ -2134,7 +2136,7 @@
               </div>
               <div class="config-card">
                 <div class="meta-label">Draft state</div>
-                <div class="config-copy">${escapeHtml(appState.setupDirty ? "Brouillon local non sauvegarde." : "Synchronise avec le fichier local.")}</div>
+                <div class="config-copy">${escapeHtml(appState.setupChanges.size ? "Brouillon local non sauvegarde." : "Synchronise avec le fichier local.")}</div>
               </div>
               <div class="config-card">
                 <div class="meta-label">Required gaps</div>
@@ -2155,12 +2157,10 @@
       }
 
       function renderSetupForm(status, force = false) {
+        if (!force && (appState.setupChanges.size || appState.setupSaving)) return;
         const setup = status?.setup || null;
         if (!setup || !setup.sections) {
           document.getElementById("setupForm").innerHTML = '<div class="empty">Setup indisponible.</div>';
-          return;
-        }
-        if (appState.setupDirty && !force) {
           return;
         }
         const form = document.getElementById("setupForm");
@@ -2241,7 +2241,7 @@
 
         document.querySelectorAll("#setupForm [data-setup-key]").forEach((input) => {
           const handler = () => {
-            markSetupDirty();
+            markSetupDirty(input.dataset.setupKey);
             refreshSetupVisibility();
           };
           input.addEventListener("input", handler);
@@ -2250,8 +2250,8 @@
         refreshSetupVisibility();
       }
 
-      function markSetupDirty() {
-        appState.setupDirty = true;
+      function markSetupDirty(key) {
+        appState.setupChanges.add(key);
         document.getElementById("setupResult").textContent = "Modifications locales en attente de sauvegarde.";
         renderSetupSummary(appState.status);
       }
@@ -2275,7 +2275,8 @@
       }
 
       function discardSetupDraft() {
-        appState.setupDirty = false;
+        if (appState.setupSaving) return;
+        appState.setupChanges.clear();
         renderSetupSummary(appState.status);
         renderSetupForm(appState.status, true);
         document.getElementById("setupResult").textContent = "Brouillon local abandonne. Valeurs rechargees depuis la config.";
@@ -2300,26 +2301,61 @@
         }
       }
 
+      function setSetupSaving(saving) {
+        appState.setupSaving = saving;
+        const form = document.getElementById("setupForm");
+        form.setAttribute("aria-busy", String(saving));
+        form.querySelectorAll("button").forEach((button) => { button.disabled = saving; });
+      }
+
       async function saveSetup(event) {
         event.preventDefault();
+        if (appState.setupSaving) return;
         const result = document.getElementById("setupResult");
-        result.textContent = "Enregistrement du setup en cours...";
+        if (!appState.setupChanges.size) {
+          result.textContent = "Aucune modification à enregistrer.";
+          return;
+        }
+
+        // Send only edits so this tab cannot overwrite unrelated changes.
+        const values = collectSetupValues();
+        const changes = Object.fromEntries([...appState.setupChanges].map((key) => [key, values[key]]));
+        ++appState.refreshVersion;
+        setSetupSaving(true);
+        result.textContent = "Enregistrement en cours…";
         try {
           const response = await fetch("/api/setup", {
             method: "POST",
             headers: { "Content-Type": "application/json" },
-            body: JSON.stringify(collectSetupValues()),
+            body: JSON.stringify(changes),
           });
           const payload = await response.json();
-          if (!response.ok) throw new Error(payload.error || `HTTP ${response.status}`);
-          appState.setupDirty = false;
+          if (!response.ok) throw new Error(payload.error || "HTTP " + response.status);
+          if (!payload.setup?.sections || !payload.setup_saved) {
+            throw new Error("Confirmation de sauvegarde manquante.");
+          }
+
+          // Keep edits made in flight and clear any submitted password still on screen.
+          for (const [key, sent] of Object.entries(changes)) {
+            const input = document.getElementById("setup-" + key);
+            if (!input || input.value !== sent) continue;
+            appState.setupChanges.delete(key);
+            if (input.dataset.secret === "true") input.value = "";
+          }
           appState.status = payload;
-          renderAll(false);
-          result.textContent = payload.setup_saved && payload.setup_saved.restart_required
-            ? "Setup enregistre. Redemarre le service dashboard pour appliquer le nouveau host ou port."
-            : "Setup enregistre. Les valeurs live ont ete rechargees.";
+          renderAll(!appState.setupChanges.size);
+          const notices = ["Configuration enregistrée."];
+          if (payload.setup_saved.restart_required) {
+            notices.push("Redémarrez le service du tableau de bord pour appliquer la nouvelle adresse.");
+          }
+          if (appState.setupChanges.size) {
+            notices.push("Des modifications plus récentes restent à enregistrer.");
+          }
+          result.textContent = notices.join(" ");
         } catch (error) {
-          result.textContent = `Erreur de save setup: ${String(error)}`;
+          result.textContent = "Erreur de sauvegarde. " + String(error);
+        } finally {
+          setSetupSaving(false);
         }
       }
 
@@ -2403,17 +2439,24 @@
       }
 
       async function fetchAll() {
+        if (appState.setupSaving) return;
+        const version = ++appState.refreshVersion;
         try {
           const [statusResponse, runtimeResponse] = await Promise.all([
             fetch("/api/status", { cache: "no-store" }),
             fetch("/api/runtime", { cache: "no-store" }),
           ]);
+          if (!statusResponse.ok || !runtimeResponse.ok) {
+            throw new Error("Données temporairement indisponibles.");
+          }
           const statusPayload = await statusResponse.json();
           const runtimePayload = await runtimeResponse.json();
+          if (version !== appState.refreshVersion) return;
           appState.status = statusPayload;
           appState.runtime = runtimePayload;
           renderAll(false);
         } catch (error) {
+          if (version !== appState.refreshVersion) return;
           document.getElementById("actionResult").textContent = `Erreur de refresh: ${String(error)}`;
         }
       }
